@@ -94,9 +94,86 @@ with tempfile.TemporaryDirectory() as tmp:
     assert raises(store.delete_version, rid, "1.2.0")
     store.commit_version(rid, "1.2.1", "", [src], convert=lambda p: "ok")
 
+    # stored originals are read-only, yet deletes still work
+    import os, stat as st
+    orig = store.ROOT / rid / "v1.2.1" / "original" / "a.txt"
+    assert not os.stat(orig).st_mode & st.S_IWRITE
+
     # delete repo
     assert raises(store.delete_repo, "../x")
     store.delete_repo(rid)
     assert store.list_repos() == []
+
+    # ---- draft: latest version's files + changes (git-like)
+    calls = []
+
+    def conv(p):
+        calls.append(Path(p).name)
+        return Path(p).read_text(encoding="utf-8")
+
+    rid = store.create_repo("ร่าง")
+    one, two = Path(tmp) / "one.txt", Path(tmp) / "two.txt"
+    one.write_text("หนึ่ง", encoding="utf-8")
+    two.write_text("สอง", encoding="utf-8")
+    assert raises(store.commit_draft, rid, "1.0.0", "", conv)  # empty draft
+    store.draft_add(rid, [one, two])
+    assert {f["status"] for f in store.draft_files(rid)} == {"new"}
+    one.write_text("แก้ต้นทางทีหลัง", encoding="utf-8")  # snapshot: later changes to the source don't count
+    store.commit_draft(rid, "1.0.0", "", conv)
+    assert sorted(calls) == ["one.txt", "two.txt"] and not (store.ROOT / rid / ".work").exists()
+    st_ = lambda: {f["name"]: f["status"] for f in store.draft_files(rid)}
+    assert st_() == {"one.txt": "unchanged", "two.txt": "unchanged"}
+    assert not store.draft_has_changes(rid)
+    assert raises(store.commit_draft, rid, "1.0.1", "", conv)  # no changes
+
+    # open for editing: identical until saved, and writable although the original is read-only
+    p = store.draft_edit(rid, "one.txt")
+    assert st_()["one.txt"] == "opened" and not store.draft_has_changes(rid)
+    p.write_text("หนึ่ง แก้แล้ว", encoding="utf-8")
+    assert st_()["one.txt"] == "modified" and store.draft_has_changes(rid)
+    assert "+หนึ่ง แก้แล้ว" in store.diff_draft(rid, conv)
+
+    # word lock file is ignored in the list but reported
+    (p.parent / "~$e.txt").write_text("x", encoding="utf-8")
+    assert store.draft_word_open(rid) and "~$e.txt" not in st_()
+    (p.parent / "~$e.txt").unlink()
+
+    # remove / restore / discard
+    store.draft_toggle(rid, "two.txt")
+    assert st_()["two.txt"] == "removed"
+    store.draft_toggle(rid, "two.txt")
+    assert st_()["two.txt"] == "unchanged"
+    store.draft_toggle(rid, "two.txt")
+
+    prompt = store.review_prompt(rid, conv)
+    for want in ("สิ่งที่อาจขาดตก", "คำถามที่ควรถามผู้เขียน", "+หนึ่ง แก้แล้ว", "ไฟล์ถูกเอาออก: two.txt", "### one.txt"):
+        assert want in prompt, want
+
+    # commit carries over unchanged files without converting them again
+    three = Path(tmp) / "three.txt"
+    three.write_text("สาม", encoding="utf-8")
+    store.draft_add(rid, [three])
+    store.draft_toggle(rid, "two.txt")  # bring two back
+    calls.clear()
+    store.commit_draft(rid, "1.1.0", "", conv)
+    assert sorted(calls) == ["one.txt", "three.txt"], calls  # two.txt reused stored md
+    files = store.load_repo(rid)["versions"][-1]["files"]
+    assert sorted(f["name"] for f in files) == ["one.txt", "three.txt", "two.txt"]
+    assert store.markdown_path(rid, "1.1.0", "two.txt.md").read_text(encoding="utf-8") == "สอง"
+    assert store.markdown_path(rid, "1.1.0", "one.txt.md").read_text(encoding="utf-8") == "หนึ่ง แก้แล้ว"
+    assert raises(store.draft_edit, rid, "nope.txt")
+    assert raises(store.draft_add, rid, [three, three])
+
+# ---- version stepper
+S = store.step_version
+assert store.default_next(None) == (1, 0, 0) and store.default_next("1.2.3") == (1, 2, 4)
+assert S((1, 0, 0), 0, 1, None) is None  # first version fixed
+assert S((1, 2, 4), 1, 1, "1.2.3") == (1, 3, 0)
+assert S((1, 2, 4), 0, 1, "1.2.3") == (2, 0, 0)
+assert S((1, 2, 4), 2, -1, "1.2.3") is None  # would equal highest
+assert S((1, 2, 5), 2, -1, "1.2.3") == (1, 2, 4)
+assert S((2, 0, 0), 0, -1, "1.2.3") is None  # 1.0.0 <= highest
+assert S((1, 3, 0), 1, -1, "1.2.3") is None
+assert S((1, 3, 0), 2, -1, "1.2.3") is None  # negative
 
 print("all store tests passed")

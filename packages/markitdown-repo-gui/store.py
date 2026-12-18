@@ -1,12 +1,17 @@
 """Repo/version storage for the MarkItDown Repo GUI. No Qt here.
 
 Layout: ROOT/<uuid>/repo.json, ROOT/<uuid>/v1.2.3/{original,markdown}/
+Draft of the next version: ROOT/<uuid>/.work/ (new or edited files) + draft.json (removed names).
+Stored originals are read-only so a version can never change after it is saved.
 """
 
+import difflib
+import filecmp
 import json
 import os
 import re
 import shutil
+import stat
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -97,6 +102,21 @@ def latest_version(meta):
     return meta["versions"][-1]["version"] if meta["versions"] else None
 
 
+def _inside(path, folder):
+    return Path(path).resolve().is_relative_to(Path(folder).resolve())
+
+
+def _rmtree(path):
+    """rmtree that also removes read-only files (stored originals)."""
+
+    def retry(fn, p, _exc):
+        os.chmod(p, stat.S_IWRITE)
+        fn(p)
+
+    if Path(path).exists():
+        shutil.rmtree(path, onexc=retry)
+
+
 def _default_convert(path):
     from markitdown import MarkItDown
 
@@ -124,13 +144,19 @@ def commit_version(repo_id, version, note, paths, convert=_default_convert):
         (tmp / "original").mkdir(parents=True)
         (tmp / "markdown").mkdir()
         for p in paths:
-            md = convert(p)
+            stored_md = p.parent.parent / "markdown" / (p.name + ".md")
+            if p.parent.name == "original" and _inside(p, repo_dir) and stored_md.exists():
+                md = stored_md.read_text(encoding="utf-8")  # unchanged file carried over: no re-convert
+            else:
+                md = convert(p)
             shutil.copy2(p, tmp / "original" / p.name)
             (tmp / "markdown" / (p.name + ".md")).write_text(md, encoding="utf-8")
             files.append({"name": p.name, "md": p.name + ".md"})
+        for f in (tmp / "original").iterdir():
+            os.chmod(f, stat.S_IREAD)
         os.rename(tmp, final)
     except BaseException:
-        shutil.rmtree(tmp, ignore_errors=True)
+        _rmtree(tmp)
         raise
     meta["versions"].append(
         {"version": "%d.%d.%d" % v, "note": note.strip(), "created": _now(), "files": files}
@@ -168,14 +194,14 @@ def delete_version(repo_id, version):
     meta["highest"] = highest_version(meta)
     meta["versions"].remove(v)
     _save_repo(repo_id, meta)  # record first: a leftover folder is harmless, a missing one is not
-    shutil.rmtree(version_dir(repo_id, version), ignore_errors=True)
+    _rmtree(version_dir(repo_id, version))
 
 
 def delete_repo(repo_id):
     path = ROOT / repo_id
     if path.parent != ROOT or not (path / "repo.json").exists():
         raise ValueError("ไม่พบ Repo")
-    shutil.rmtree(path)
+    _rmtree(path)
 
 
 def export_version(repo_id, version, dest):
@@ -190,14 +216,8 @@ def _read_md(repo_id, version, files):
     return {f["name"]: markdown_path(repo_id, version, f["md"]).read_text(encoding="utf-8") for f in files}
 
 
-def diff_versions(repo_id, old, new):
-    """Unified diff of the Markdown of every file between two versions."""
-    import difflib
-
-    meta = load_repo(repo_id)
-    a = _read_md(repo_id, old, _find_version(meta, old)["files"])
-    b = _read_md(repo_id, new, _find_version(meta, new)["files"])
-    va, vb = fmt_version(parse_version(old)), fmt_version(parse_version(new))
+def _diff(a, b, la, lb):
+    """Unified diff of {name: markdown} dicts. Empty string when equal."""
     out = []
     for name in sorted(a.keys() | b.keys()):
         if name not in b:
@@ -209,11 +229,222 @@ def diff_versions(repo_id, old, new):
         out.extend(
             difflib.unified_diff(
                 a.get(name, "").splitlines(), b.get(name, "").splitlines(),
-                f"{va}/{name}", f"{vb}/{name}", lineterm="",
+                f"{la}/{name}", f"{lb}/{name}", lineterm="",
             )
         )
         out.append("")
-    return "\n".join(out) if out else f"{va} กับ {vb} ไม่มีความแตกต่าง"
+    return "\n".join(out)
+
+
+def diff_versions(repo_id, old, new):
+    """Unified diff of the Markdown of every file between two versions."""
+    meta = load_repo(repo_id)
+    a = _read_md(repo_id, old, _find_version(meta, old)["files"])
+    b = _read_md(repo_id, new, _find_version(meta, new)["files"])
+    va, vb = fmt_version(parse_version(old)), fmt_version(parse_version(new))
+    return _diff(a, b, va, vb) or f"{va} กับ {vb} ไม่มีความแตกต่าง"
+
+
+# ---- version stepper (the ↑/↓ buttons)
+
+def default_next(highest):
+    if highest is None:
+        return FIRST_VERSION
+    a, b, c = parse_version(highest)
+    return (a, b, c + 1)
+
+
+def step_version(v, part, delta, highest):
+    """↑ adds 1 to one part and zeroes the parts to its right (semver); ↓ subtracts 1.
+    Returns None when the result is not allowed (first version is fixed at 1.0.0)."""
+    if highest is None:
+        return None
+    parts = list(v)
+    parts[part] += delta
+    if delta > 0:
+        parts[part + 1:] = [0] * (2 - part)
+    new = tuple(parts)
+    return new if min(new) >= 0 and new > parse_version(highest) else None
+
+
+# ---- draft of the next version (latest version's files + changes)
+
+def _work(repo_id):
+    return ROOT / repo_id / ".work"
+
+
+def _draft_meta(repo_id):
+    p = ROOT / repo_id / "draft.json"
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {"removed": []}
+
+
+def _save_draft(repo_id, d):
+    (ROOT / repo_id / "draft.json").write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+
+
+def _base_files(repo_id):
+    """{name: path of stored original} of the latest version."""
+    meta = load_repo(repo_id)
+    latest = latest_version(meta)
+    if latest is None:
+        return {}
+    folder = version_dir(repo_id, latest) / "original"
+    return {f["name"]: folder / f["name"] for f in _find_version(meta, latest)["files"]}
+
+
+def _unremove(repo_id, names):
+    d = _draft_meta(repo_id)
+    d["removed"] = [n for n in d["removed"] if n not in names]
+    _save_draft(repo_id, d)
+
+
+def _copy_writable(src, dst):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    os.chmod(dst, stat.S_IREAD | stat.S_IWRITE)  # copy2 keeps read-only bits of stored originals
+
+
+def draft_files(repo_id):
+    """[{name, path, status}] with status: unchanged | opened | modified | new | removed.
+    'opened' = copied for editing but still identical to the base."""
+    base = _base_files(repo_id)
+    removed = set(_draft_meta(repo_id)["removed"])
+    work = {}
+    if _work(repo_id).exists():
+        work = {p.name: p for p in _work(repo_id).iterdir() if p.is_file() and not p.name.startswith("~$")}
+    out = []
+    for name in sorted(base.keys() | work.keys(), key=str.lower):
+        if name in work:
+            if name not in base:
+                status = "new"
+            elif filecmp.cmp(work[name], base[name], shallow=True):
+                status = "opened"
+            else:
+                status = "modified"
+            out.append({"name": name, "path": work[name], "status": status})
+        else:
+            out.append({"name": name, "path": base[name], "status": "removed" if name in removed else "unchanged"})
+    return out
+
+
+def draft_has_changes(repo_id):
+    return any(f["status"] in ("new", "modified", "removed") for f in draft_files(repo_id))
+
+
+def draft_add(repo_id, paths):
+    """Snapshot dropped files into the draft (like git add). Same name replaces the base file."""
+    paths = [Path(p) for p in paths]
+    names = [p.name for p in paths]
+    dup = {n for n in names if names.count(n) > 1}
+    if dup:
+        raise ValueError("มีไฟล์ชื่อซ้ำกัน: " + ", ".join(sorted(dup)))
+    for p in paths:
+        _copy_writable(p, _work(repo_id) / p.name)
+    _unremove(repo_id, names)
+
+
+def draft_edit(repo_id, name):
+    """Copy a base file into the draft for editing (once) and return the path to open."""
+    dst = _work(repo_id) / name
+    if not dst.exists():
+        base = _base_files(repo_id)
+        if name not in base:
+            raise ValueError(f"ไม่พบไฟล์ {name} ในเวอร์ชันล่าสุด")
+        _copy_writable(base[name], dst)
+    _unremove(repo_id, [name])
+    return dst
+
+
+def draft_toggle(repo_id, name):
+    """Edited/new file: discard the draft copy. Unchanged: remove from next version.
+    Removed: bring it back."""
+    dst = _work(repo_id) / name
+    if dst.exists():
+        dst.unlink()  # PermissionError while Word has it open
+        return
+    d = _draft_meta(repo_id)
+    if name in d["removed"]:
+        d["removed"].remove(name)
+    elif name in _base_files(repo_id):
+        d["removed"].append(name)
+    _save_draft(repo_id, d)
+
+
+def draft_word_open(repo_id):
+    """Word keeps a ~$ owner file next to a document while it is open."""
+    w = _work(repo_id)
+    return w.exists() and any(p.name.startswith("~$") for p in w.iterdir())
+
+
+def draft_clear(repo_id):
+    _rmtree(_work(repo_id))
+    (ROOT / repo_id / "draft.json").unlink(missing_ok=True)
+
+
+def commit_draft(repo_id, version, note, convert=_default_convert):
+    if not draft_has_changes(repo_id):
+        raise ValueError("ร่างยังไม่มีการเปลี่ยนแปลงจากเวอร์ชันล่าสุด")
+    paths = [f["path"] for f in draft_files(repo_id) if f["status"] != "removed"]
+    vname = commit_version(repo_id, version, note, paths, convert)
+    try:
+        draft_clear(repo_id)
+    except OSError:
+        pass  # a file still open in Word stays behind; it equals the new base, so it shows as 'opened'
+    return vname
+
+
+def _base_md(repo_id):
+    meta = load_repo(repo_id)
+    latest = latest_version(meta)
+    return _read_md(repo_id, latest, _find_version(meta, latest)["files"]) if latest else {}
+
+
+def _draft_md(repo_id, convert):
+    base = _base_md(repo_id)
+    return {
+        f["name"]: base[f["name"]] if f["status"] in ("unchanged", "opened") else convert(f["path"])
+        for f in draft_files(repo_id)
+        if f["status"] != "removed"
+    }
+
+
+def _base_label(repo_id):
+    latest = latest_version(load_repo(repo_id))
+    return fmt_version(parse_version(latest)) if latest else "(ว่าง)"
+
+
+def diff_draft(repo_id, convert=_default_convert):
+    text = _diff(_base_md(repo_id), _draft_md(repo_id, convert), _base_label(repo_id), "ร่าง")
+    return text or "ร่างไม่มีความแตกต่างจากเวอร์ชันล่าสุด"
+
+
+def review_prompt(repo_id, convert=_default_convert):
+    """Ready-to-paste prompt asking an AI assistant to review the draft (one-shot)."""
+    base, draft = _base_md(repo_id), _draft_md(repo_id, convert)
+    label = _base_label(repo_id)
+    diff = _diff(base, draft, label, "ร่าง")
+    if not diff:
+        raise ValueError("ร่างยังไม่มีการเปลี่ยนแปลงจากเวอร์ชันล่าสุด")
+    changed = [n for n in sorted(draft) if base.get(n) != draft[n]]
+    full = "\n\n".join(f"### {n}\n\n````markdown\n{draft[n]}\n````" for n in changed)
+    name = load_repo(repo_id)["name"]
+    return f"""คุณคือผู้ช่วยตรวจทานเอกสาร ช่วยตรวจ "ร่างเวอร์ชันใหม่" ของเอกสาร "{name}" เทียบกับเวอร์ชัน {label}
+ตอบเป็นภาษาไทย แบ่งเป็นหัวข้อดังนี้:
+1. สิ่งที่อาจขาดตกหรือยังไม่ครบถ้วน
+2. จุดที่ขัดแย้ง ไม่สอดคล้อง หรืออาจผิดพลาด (เช่น ตัวเลข วันที่ ชื่อ การอ้างอิงถึงส่วนอื่น)
+3. คำถามที่ควรถามผู้เขียนเกี่ยวกับส่วนที่แก้ไขหรือเพิ่มเข้ามา
+4. ข้อเสนอแนะอื่น ๆ (ถ้ามี)
+
+## สิ่งที่เปลี่ยน (unified diff: บรรทัด - คือของเดิม, + คือของใหม่)
+
+````diff
+{diff}
+````
+
+## เนื้อหาเต็มของไฟล์ที่เปลี่ยน
+
+{full or "(มีแค่การเอาไฟล์ออก)"}
+"""
 
 
 def search(query):
